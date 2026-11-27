@@ -22,6 +22,10 @@
 
 .PARAMETER GroupId
     Object ID(s) of the Entra ID group(s) whose members should be checked. Nested groups are expanded.
+    Use either -GroupId or -User.
+
+.PARAMETER User
+    UPN(s) of individual user(s) to check instead of a group, e.g. -User 'jane@contoso.com'.
 
 .PARAMETER WorkspaceId
     The Log Analytics workspace ID (the "Workspace ID" GUID on the workspace overview, not the resource ID).
@@ -57,17 +61,21 @@
     .\mon.ps1 -GroupId 'a1b2c3d4-...' -WorkspaceId 'e5f6...' -Lookback 12h
 
 .EXAMPLE
+    .\mon.ps1 -User 'jane@contoso.com' -WorkspaceId 'e5f6...' -Lookback 24h
+
+.EXAMPLE
     .\mon.ps1 -GroupId 'a1b2...','c3d4...' -WorkspaceId 'e5f6...' -StartTime '2026-11-01' -EndTime '2026-11-15' -IncludeNonInteractive -OutputCsv .\signins.csv
 
 .NOTES
-    Requires modules: Microsoft.Graph.Groups, Az.Accounts, Az.OperationalInsights
-        Install-Module Microsoft.Graph.Groups, Az.Accounts, Az.OperationalInsights -Scope CurrentUser
+    Requires modules: Microsoft.Graph.Groups, Microsoft.Graph.Users, Az.Accounts, Az.OperationalInsights
+        Install-Module Microsoft.Graph.Groups, Microsoft.Graph.Users, Az.Accounts, Az.OperationalInsights -Scope CurrentUser
     Permissions: Graph GroupMember.Read.All + User.Read.All; Log Analytics Reader (or Sentinel Reader) on the workspace.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Lookback')]
 param(
-    [Parameter(Mandatory)]
     [string[]]$GroupId,
+
+    [string[]]$User,
 
     [Parameter(Mandatory)]
     [string]$WorkspaceId,
@@ -98,6 +106,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([bool]$GroupId -eq [bool]$User) {
+    throw 'Specify either -GroupId or -User (but not both).'
+}
 
 function ConvertTo-LookbackTimeSpan {
     param([Parameter(Mandatory)][string]$Value)
@@ -133,12 +145,12 @@ function ConvertTo-LookbackTimeSpan {
 }
 
 #region Modules / connections
-foreach ($m in 'Microsoft.Graph.Groups', 'Az.Accounts', 'Az.OperationalInsights') {
+foreach ($m in 'Microsoft.Graph.Groups', 'Microsoft.Graph.Users', 'Az.Accounts', 'Az.OperationalInsights') {
     if (-not (Get-Module -ListAvailable -Name $m)) {
         throw "Required module '$m' is not installed. Run: Install-Module $m -Scope CurrentUser"
     }
 }
-Import-Module Microsoft.Graph.Groups, Az.Accounts, Az.OperationalInsights
+Import-Module Microsoft.Graph.Groups, Microsoft.Graph.Users, Az.Accounts, Az.OperationalInsights
 
 if (-not (Get-MgContext)) {
     $mgParams = @{ Scopes = 'GroupMember.Read.All', 'User.Read.All'; NoWelcome = $true }
@@ -170,23 +182,36 @@ $endKql   = $endUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
 $apiTimespan = (New-TimeSpan -Start $startUtc -End (Get-Date).ToUniversalTime()).Add([timespan]::FromHours(1))
 #endregion
 
-#region Resolve group members
-Write-Host "Resolving members of $($GroupId.Count) group(s)..." -ForegroundColor Cyan
+#region Resolve target users
 $users = @{}
-foreach ($gid in $GroupId) {
-    $members = Get-MgGroupTransitiveMemberAsUser -GroupId $gid -All -Property 'id,displayName,userPrincipalName'
-    foreach ($u in $members) {
-        if (-not $users.ContainsKey($u.Id)) {
-            $users[$u.Id] = [pscustomobject]@{
-                Id                = $u.Id
-                DisplayName       = $u.DisplayName
-                UserPrincipalName = $u.UserPrincipalName
-            }
+if ($User) {
+    Write-Host "Resolving $($User.Count) user(s)..." -ForegroundColor Cyan
+    $members = foreach ($upn in $User) {
+        try {
+            Get-MgUser -UserId $upn -Property 'id,displayName,userPrincipalName'
+        }
+        catch {
+            Write-Warning "User '$upn' not found in Entra ID: $($_.Exception.Message)"
+        }
+    }
+}
+else {
+    Write-Host "Resolving members of $($GroupId.Count) group(s)..." -ForegroundColor Cyan
+    $members = foreach ($gid in $GroupId) {
+        Get-MgGroupTransitiveMemberAsUser -GroupId $gid -All -Property 'id,displayName,userPrincipalName'
+    }
+}
+foreach ($u in $members) {
+    if ($u -and -not $users.ContainsKey($u.Id)) {
+        $users[$u.Id] = [pscustomobject]@{
+            Id                = $u.Id
+            DisplayName       = $u.DisplayName
+            UserPrincipalName = $u.UserPrincipalName
         }
     }
 }
 if ($users.Count -eq 0) {
-    Write-Warning 'No user members found in the supplied group(s).'
+    Write-Warning $(if ($User) { 'None of the supplied users could be resolved.' } else { 'No user members found in the supplied group(s).' })
     return
 }
 Write-Host "Found $($users.Count) unique user(s)." -ForegroundColor Cyan
